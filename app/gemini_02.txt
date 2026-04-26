@@ -1,0 +1,45 @@
+Aquí tienes el análisis detallado del sistema de registro de eventos (logging) y el impacto crítico que tiene su uso en un sistema de tiempo real.
+
+### 1. Análisis del Código Fuente (`logger.h`, `logger.c` y `app.c`)
+
+Estos tres archivos trabajan en conjunto para proporcionar una herramienta de depuración que imprime mensajes en la consola, pero con un detalle técnico muy importante a nivel de hardware.
+
+**`logger.h` y `logger.c` (El sistema de Logging)**
+* **Configuración:** En `logger.h` vemos que `LOGGER_CONFIG_USE_SEMIHOSTING` está configurado en `1`. Esto significa que el sistema usará la técnica de *Semihosting* (la que vimos anteriormente) para enviar texto a la PC a través del depurador usando `printf()`.
+* **La Macro `LOGGER_INFO()`:** Esta es la parte más crítica. Cuando usas `LOGGER_INFO()`, el código hace exactamente tres cosas:
+    1.  `__asm("CPSID i");`: **Deshabilita todas las interrupciones** del microcontrolador. Literalmente le tapa los oídos al procesador.
+    2.  Prepara el texto (`snprintf`) y llama a `logger_log_print_()`, la cual ejecuta el `printf()` por semihosting.
+    3.  `__asm("CPSIE i");`: **Vuelve a habilitar las interrupciones**.
+
+**`app.c` (Integración)**
+* Usa `LOGGER_INFO()` profusamente dentro de `app_init()` para reportar en la consola que el sistema arrancó, imprimir los nombres de las tareas y el valor inicial de los contadores. En la inicialización, esto no es un problema porque el sistema aún no está operando en "tiempo real".
+
+---
+
+### 2. El Impacto de usar `LOGGER_INFO()` en el Bucle Principal
+
+Si decides colocar un `LOGGER_INFO()` dentro de `app_update()` o dentro del código de alguna de tus tareas (`task_a_update` o `task_b_update`), **el impacto en el sistema es catastrófico para el tiempo real**.
+
+Como el Semihosting es extremadamente lento (puede tardar decenas o cientos de milisegundos en enviar un mensaje a la PC) y `LOGGER_INFO()` deshabilita las interrupciones mientras esto ocurre, veamos cómo destroza la evolución de tus variables:
+
+#### **A. Impacto en `g_app_tick_cnt`**
+* **Unidad:** Ticks (Milisegundos).
+* **Impacto:** **Pérdida de Ticks (Desincronización).**
+    * *Explicación:* El SysTick intenta interrumpir al procesador cada 1 milisegundo para incrementar `g_app_tick_cnt`. Sin embargo, como `LOGGER_INFO()` ejecuta `__asm("CPSID i")`, el procesador ignora el reloj.
+    * Si el `printf` tarda, por ejemplo, 50 milisegundos en enviar el texto a la PC, el SysTick habrá intentado "tocar la puerta" 50 veces. El procesador solo recordará el último intento. Cuando el log termina y se habilitan las interrupciones (`CPSIE i`), `g_app_tick_cnt` subirá en 1, **pero se habrán perdido 49 milisegundos de tiempo real**. Tu sistema dejará de ser determinista.
+
+#### **B. Impacto en `task_dta_list[index].WCET` (Worst-Case Execution Time)**
+* **Unidad:** Microsegundos ($\mu$s).
+* **Impacto:** **Picos irrazonablemente altos (Saturación de la métrica).**
+    * *Explicación:* El ciclo `app_update()` usa un contador de ciclos de hardware (`cycle_counter_get_time_us()`) para medir exactamente cuánto tarda una tarea en ejecutarse.
+    * Si la "Task A" ejecuta un `LOGGER_INFO()`, el contador seguirá corriendo mientras la CPU está congelada hablando por Semihosting con la PC.
+    * En lugar de que la tarea tarde los 15 o 20 $\mu$s normales, el Last Execution Time (`LET`) saltará a valores como 50,000 $\mu$s o más. Como el `WCET` guarda el "peor caso histórico", esta variable se clavará en ese valor gigante, arruinando tu capacidad de medir el rendimiento real de tu algoritmo lógico.
+
+#### **C. Impacto en `g_app_runtime_us`**
+* **Unidad:** Microsegundos ($\mu$s).
+* **Impacto:** **Sobrecarga temporal (Deadline Miss).**
+    * *Explicación:* Esta variable suma el tiempo de todas las tareas ejecutadas en ese ciclo. El objetivo del Ejecutivo Cíclico es que este valor sea **estrictamente menor a 1000 $\mu$s** (1 milisegundo) para que el procesador pueda ir a dormir (`SLEEPMode`) y despertar a tiempo para el siguiente ciclo.
+    * Al imprimir un log, `g_app_runtime_us` sumará los miles de microsegundos que tardó el semihosting. Superará ampliamente la barrera de los 1000 $\mu$s. El ciclo actual pisará al siguiente, el procesador nunca entrará en modo ahorro de energía, y la estructura misma del Ejecutivo Cíclico colapsará.
+
+**Conclusión de Diseño:**
+La macro `LOGGER_INFO()` provista en este TP está diseñada exclusivamente para usarse durante la **inicialización** (`app_init()`). **Jamás debe usarse dentro de los bucles de actualización periódicos** (`app_update()`, `task_update()`) en un sistema *Bare Metal* a menos que estés dispuesto a destruir deliberadamente el comportamiento en tiempo real temporalmente solo para inspeccionar una variable.

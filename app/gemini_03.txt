@@ -1,0 +1,25 @@
+¡Excelente progreso! Al analizar estos tres archivos, estamos entrando en la capa de **Abstracción de Hardware** y en las herramientas de **medición de tiempo de ultra precisión** del microcontrolador . 
+
+Como estudiante de ingeniería, vas a notar que estos archivos son fundamentales para que el código sea profesional, portable (que sirva para muchas placas) y determinista.
+
+Aquí tienes la explicación detallada de cada uno:
+
+### 1. `board.h` (Abstracción de Hardware - BSP)
+Este archivo actúa como un "diccionario de traducción" entre tu código de aplicación y el hardware físico. Su objetivo principal es la **portabilidad**.
+* **El Selector de Placa:** En la parte superior, define un listado de placas de desarrollo de ST (Núcleo y Discovery) y asigna un valor numérico a cada una. La línea clave es `#define BOARD (NUCLEO_F103RC)`, que le dice al compilador para qué placa específica estamos compilando hoy.
+* **Mapeo de Pines:** Utiliza directivas condicionales (`#if`, `#endif`) para evaluar qué placa está seleccionada. Dependiendo de eso, asocia nombres genéricos y fáciles de recordar (como `BTN_A_PIN` o `LED_A_ON`) con los pines y estados reales definidos en las librerías de ST (como `B1_Pin` o `GPIO_PIN_SET`).
+* **Ventaja:** Si mañana te cambian la placa NUCLEO-F103 por una NUCLEO-F429ZI, solo tienes que cambiar el `#define BOARD` a `NUCLEO_F429ZI`. Todo tu código de `main.c` o de las tareas (que usa `LED_A_ON`) seguirá funcionando perfectamente sin tener que buscar y reemplazar pines por todos lados.
+
+### 2. `dwt.h` (Cronómetro de Precisión por Hardware)
+Este archivo gestiona el **DWT** (*Data Watchpoint and Trace*), que es una unidad de depuración avanzada integrada directamente en el núcleo de los procesadores ARM Cortex-M. * **¿Cómo funciona?** El DWT tiene un registro de 32 bits llamado `CYCCNT` (Cycle Count) que **se incrementa en 1 por cada ciclo de reloj exacto del procesador**. Si tu procesador corre a 64 MHz, este registro cuenta 64 millones de veces por segundo. Es el cronómetro más preciso que tiene el chip.
+* **Las funciones clave (`inline`):**
+    * `cycle_counter_init()`: Enciende la unidad de depuración habilitando el bit `TRCENA` en el registro `DEMCR`, pone el contador en 0 y lo arranca habilitando `CYCCNTENA`.
+    * `cycle_counter_get()`: Simplemente devuelve el valor actual en bruto de los ciclos.
+    * `cycle_counter_get_time_us()`: Convierte esos ciclos en **microsegundos** reales, dividiendo la cuenta de ciclos por los MHz del procesador (`SystemCoreClock / 1000000`).
+* **Relación con el proyecto:** Si recuerdas cómo evolucionaba la variable `WCET` en el archivo `app.c`, estas son exactamente las funciones que el Ejecutivo Cíclico utiliza por detrás para medir con precisión quirúrgica cuánto tarda una tarea en ejecutarse.
+
+### 3. `systick.c` (Retardos bloqueantes de ultra precisión)
+Este archivo implementa una función `systick_delay_us(uint32_t delay_us)` que genera un retardo exacto en microsegundos usando el temporizador SysTick. * **La mecánica subyacente:** En lugar de usar interrupciones, esta función lee directamente el registro físico del contador del SysTick (`SysTick->VAL`) de forma continua en un bucle (*polling*). El SysTick es un contador descendente (cuenta hacia abajo).
+* **El cálculo:** Primero, calcula cuántos "tictacs" (ciclos) del SysTick equivalen a los microsegundos que pediste, usando la fórmula `target = delay_us * (SystemCoreClock / 1000000UL)`.
+* **La trampa del desbordamiento (Wrap-around):** Como el SysTick cuenta hacia abajo hasta llegar a 0 y luego se recarga con un valor máximo (`SysTick->LOAD`), el bucle `while(1)` tiene un `if/else` inteligente. Si el contador se reinicia mientras está midiendo el tiempo, la matemática ajusta la diferencia sumando el valor de recarga (`LOAD + start - current`) para no perder la cuenta.
+* **Advertencia de Diseño:** Si bien esta función es genial porque te permite esperar fracciones muy pequeñas de tiempo (ej. 10 microsegundos para que un sensor se estabilice), es una función **bloqueante** (se queda atrapada en el `while(1)` hasta terminar). En la filosofía de un Ejecutivo Cíclico, solo deberías usarla para retardos de muy pocos microsegundos; si le pides un delay de muchos milisegundos, romperás el comportamiento en tiempo real del sistema.

@@ -1,0 +1,60 @@
+Este proyecto implementa una arquitectura muy elegante y robusta para sistemas embebidos: un **Ejecutivo Cíclico (Cyclic Executive)** impulsado por eventos temporales (Event-Triggered System), funcionando directamente sobre el hardware (Bare Metal) sin necesidad de un Sistema Operativo en Tiempo Real (RTOS).
+
+A continuación, te explico el funcionamiento de cada módulo y la evolución de las variables clave que solicitaste.
+
+### 1. Análisis del Código Fuente
+
+#### **El Corazón del Sistema: `app.c`**
+Este archivo contiene el planificador (scheduler) del ejecutivo cíclico.
+* **`app_init()`:** Es la función de configuración inicial. Inicializa los contadores, el medidor de ciclos de reloj (DWT), y recorre un arreglo de tareas (`task_cfg_list`) ejecutando la función `_init` de cada una (Task A y Task B). También establece las métricas de las tareas a sus valores por defecto (ej. el Peor Tiempo de Ejecución o WCET arranca en 0).
+* **`app_update()`:** Es el bucle de control principal. Su comportamiento es el siguiente:
+    1.  Verifica de forma segura (deshabilitando interrupciones brevemente con `__asm("CPSID i")`) si la variable `g_app_tick_cnt` es mayor a cero. Esta variable actúa como una "bandera" o semáforo que indica que pasó 1 milisegundo.
+    2.  Si pasó el tiempo, "consume" ese evento restándole 1 al contador y entra en el bucle de ejecución de tareas.
+    3.  Recorre el arreglo de tareas, mide el tiempo exacto que tarda en ejecutarse cada `_update` y actualiza las estadísticas (LET, BCET, WCET).
+    4.  Una vez ejecutadas todas las tareas, llama a `HAL_PWR_EnterSLEEPMode(0, PWR_SLEEPENTRY_WFI)`. Esto **duerme el procesador** para ahorrar energía hasta que ocurra la próxima interrupción.
+
+#### **El Reloj del Sistema: `stm32f1xx_it.c` y `app_it.c`**
+* **`stm32f1xx_it.c`:** Contiene las rutinas de interrupción (ISR). La más importante aquí es `SysTick_Handler()`, que se ejecuta automáticamente por hardware cada 1 milisegundo. Además de avisarle a la HAL de ST, llama a `HAL_SYSTICK_IRQHandler()`.
+* **`app_it.c`:** Define `HAL_SYSTICK_Callback()`, que es la función a la que finalmente llega la interrupción del SysTick. Su único trabajo es hacer `g_app_tick_cnt++`. Es decir, incrementa la "bandera" para avisarle a `app_update()` que es hora de despertar y trabajar.
+
+#### **El Punto de Entrada: `main.c`**
+* Inicializa el hardware subyacente (HAL, relojes, GPIO, USART).
+* Delega la lógica de la aplicación llamando a `app_init()` antes de entrar a su bucle infinito.
+* Dentro del `while(1)`, simplemente llama continuamente a `app_update()`.
+
+#### **Las Tareas: `task_a.c` y `task_b.c`**
+Son los módulos donde reside la lógica útil de tu programa.
+* **`task_a.c`:** Dependiendo de una macro (`TEST_X`), muestra ejemplos de código bloqueante (ej. usando un bucle `for` largo o `HAL_Delay()`). En un ejecutivo cíclico estricto, el código bloqueante es destructivo porque retrasa la ejecución del resto de las tareas.
+* **`task_b.c`:** Muestra ejemplos de código no bloqueante usando máquinas de estado y variables estáticas (`static`). Revisa si pasó el tiempo comparando `HAL_GetTick()`, y si no pasó, sale inmediatamente permitiendo que el sistema fluya.
+
+---
+
+### 2. Evolución de las Variables
+
+A continuación, se detalla cómo cambian estas tres variables desde que arranca el sistema:
+
+#### **`g_app_tick_cnt`**
+* **Propósito:** Es un contador de eventos temporales (ticks) pendientes de procesar.
+* **Unidad:** Ticks del sistema (1 tick = 1 milisegundo).
+* **Evolución:**
+    * En `app_init()` (vía `app_it_init()`), se inicializa en **0**.
+    * De forma asíncrona (en segundo plano), la interrupción `SysTick_Handler` la incrementa en **+1** cada milisegundo.
+    * En el bucle de `app_update()`, si la variable es `> 0`, el procesador se despierta, la decrementa en **-1** (consumiendo el evento) y ejecuta las tareas.
+    * En un sistema sano, esta variable alternará constantemente entre `1` y `0`. Si llega a valer `2` o más, significa que las tareas están tardando más de 1 ms en ejecutarse y el sistema está perdiendo ciclos de tiempo real (sobrecarga temporal).
+
+#### **`g_app_runtime_us`**
+* **Propósito:** Mide el tiempo total que tomó ejecutar *todas* las tareas en el ciclo actual antes de que el microcontrolador se vaya a dormir.
+* **Unidad:** Microsegundos (µs).
+* **Evolución:**
+    * Al inicio de cada evento en `app_update()`, se resetea a **0** (`g_app_runtime_us = 0;`).
+    * A medida que el bucle `for` recorre las tareas (Task A, Task B...), se acumula el tiempo que tardó cada una en ese ciclo específico sumando el LET (Last Execution Time): `g_app_runtime_us += task_dta_list[index].LET;`.
+    * Al terminar el bucle, su valor final representa el tiempo total de procesamiento activo (CPU ocupada). El tiempo restante hasta llegar a 1000 µs (1 ms) es el tiempo que la CPU pasará en reposo (modo SLEEP).
+
+#### **`task_dta_list[index].WCET` (Worst-Case Execution Time)**
+* **Propósito:** Registrar el tiempo máximo histórico que ha demorado una tarea específica en ejecutarse. Es fundamental para garantizar que los sistemas de tiempo real cumplan con sus plazos (deadlines).
+* **Unidad:** Microsegundos (µs).
+* **Evolución:**
+    * En `app_init()`, se inicializa en **0** (`TASK_X_WCET_INI`).
+    * En cada ciclo de `app_update()`, después de que la tarea *X* se ejecuta, se mide su tiempo actual o LET (Last Execution Time).
+    * El código hace la comparación: `if (task_dta_list[index].WCET < task_dta_list[index].LET)`. Si el tiempo que tardó recién es mayor al máximo histórico registrado, **el WCET se sobreescribe con el nuevo valor del LET**.
+    * Por lo tanto, esta variable solo sube. Evoluciona buscando el "peor escenario posible". Si la tarea siempre tarda 15 µs, el WCET será 15 µs. Si un día, por una condición de código, tarda 45 µs, el WCET saltará a 45 µs y se quedará en ese valor para que el ingeniero sepa que ese es el límite de diseño.
